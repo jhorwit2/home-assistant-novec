@@ -1,0 +1,20 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "data": {
+          "username": "SmartHub username",
+          "password": "SmartHub password"
+        },
+        "description": "Sign in with your NOVEC SmartHub account. The integration discovers your electric account automatically."
+      }
+    },
+    "error": {
+      "invalid_auth": "NOVEC rejected the username or password.",
+      "cannot_connect": "Could not connect to NOVEC SmartHub or discover an electric account."
+    },
+    "abort": {
+      "already_configured": "This NOVEC account and service location are already configured."
+    }
+  }
+}
