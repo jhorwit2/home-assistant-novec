@@ -38,7 +38,7 @@
         "data": {
           "rate_schedule": "Rate schedule"
         },
-        "description": "Your bill shows the schedule. Costs use NOVEC's published rates, including the monthly service charge, and leave out taxes. Changing the schedule prices all stored usage again."
+        "description": "Your bill shows the schedule. Usage that is not billed yet is priced with it. Once NOVEC posts a bill, the costs of its period add up to the bill. Changing the schedule prices all stored usage again."
       }
     }
   },

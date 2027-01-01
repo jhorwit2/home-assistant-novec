@@ -31,9 +31,9 @@ from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_conversion import EnergyConverter
 
+from .billing import Bill, price_usage
 from .const import DOMAIN
 from .parser import HOUR, UsageInterval
-from .rates import hourly_cost
 
 EPOCH = dt_util.utc_from_timestamp(0)
 # Smaller differences are floating-point noise, not a corrected reading.
@@ -123,9 +123,9 @@ async def async_store_hours(
     hass: HomeAssistant,
     metadata: StatisticMetaData,
     hours: Mapping[datetime, HourUsage],
-) -> None:
-    """Insert or replace hours of usage and wait until they are saved."""
-    await _async_merge(
+) -> bool:
+    """Insert or replace hours of usage and return whether anything changed."""
+    return await _async_merge(
         hass,
         metadata,
         {start: (hour.energy_kwh, hour.complete) for start, hour in hours.items()},
@@ -137,17 +137,18 @@ async def async_store_cost(
     consumption: StatisticMetaData,
     cost: StatisticMetaData,
     schedule: str,
-    since: datetime,
+    bills: list[Bill],
 ) -> None:
-    """Price the stored usage from one hour on."""
+    """Price all stored usage."""
     await async_wait_for_recorder(hass)
-    costs: dict[datetime, tuple[float, bool]] = {}
-    for row in await _async_read(hass, consumption["statistic_id"], since, None):
-        start = dt_util.utc_from_timestamp(row["start"])
-        amount = hourly_cost(schedule, start, row.get("state") or 0.0)
-        if amount is not None:
-            costs[start] = (amount, True)
-    await _async_merge(hass, cost, costs)
+    usage = {
+        dt_util.utc_from_timestamp(row["start"]): row.get("state") or 0.0
+        for row in await _async_read(hass, consumption["statistic_id"], EPOCH, None)
+    }
+    costs = await hass.async_add_executor_job(price_usage, usage, schedule, bills)
+    await _async_merge(
+        hass, cost, {start: (amount, True) for start, amount in costs.items()}
+    )
 
 
 async def _async_read(
@@ -171,14 +172,16 @@ async def _async_merge(
     hass: HomeAssistant,
     metadata: StatisticMetaData,
     hours: Mapping[datetime, tuple[float, bool]],
-) -> None:
+) -> bool:
     """Insert or replace hours, given as their value and whether it is complete.
+
+    Returns whether anything changed.
 
     Statistics hold a running total, so a change to one hour also moves the
     total of every stored hour after it.
     """
     if not hours:
-        return
+        return False
     await async_wait_for_recorder(hass)
     statistic_id = metadata["statistic_id"]
 
@@ -218,3 +221,4 @@ async def _async_merge(
     if changed:
         async_add_external_statistics(hass, metadata, changed)
         await async_wait_for_recorder(hass)
+    return bool(changed)

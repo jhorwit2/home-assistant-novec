@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 from freezegun.api import FrozenDateTimeFactory
 import pytest
@@ -21,7 +21,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 
-from .conftest import LOCATION, NOW, PASSWORD, FakePortal
+from .conftest import LOCATION, NOW, PASSWORD, FakePortal, make_bill
 
 STATISTIC_ID = f"{DOMAIN}:electricity_consumption_{LOCATION}"
 COST_ID = f"{DOMAIN}:electricity_cost_{LOCATION}"
@@ -379,3 +379,55 @@ async def test_cost_can_be_turned_off(
     await hass.async_block_till_done(wait_background_tasks=True)
     assert await hours(hass)
     assert await hours(hass, COST_ID) == {}
+
+
+def between(
+    values: dict[datetime, float], first_day: datetime, end_day: datetime
+) -> float:
+    """Add up the hours between two local midnights in summer."""
+    offset = timedelta(hours=4)
+    return sum(
+        value
+        for start, value in values.items()
+        if first_day + offset <= start.replace(tzinfo=None) < end_day + offset
+    )
+
+
+async def test_cost_matches_a_bill_once_it_is_posted(
+    hass: HomeAssistant,
+    portal: FakePortal,
+    entry: MockConfigEntry,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    await setup(hass, entry)
+    begin, end = datetime(2026, 8, 21), datetime(2026, 9, 5)
+    estimate = await hours(hass, COST_ID)
+
+    portal.bills = [make_bill(begin.date(), end.date(), 360, 61.0)]
+    for _ in range(6):
+        await advance(hass, freezer, timedelta(hours=1, seconds=1))
+    cost = await hours(hass, COST_ID)
+    assert between(cost, begin, end) == pytest.approx(61.0, abs=0.01)
+    # Later usage stays an estimate, adjusted by how the bill compared.
+    factor = 61.0 / between(estimate, begin, end)
+    assert between(cost, end, datetime(2026, 9, 11)) == pytest.approx(
+        between(estimate, end, datetime(2026, 9, 11)) * factor, abs=0.02
+    )
+
+    # The bill still applies after a restart while SmartHub can't show it.
+    portal.bills_status = 500
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert await hours(hass, COST_ID) == cost
+    assert entry.runtime_data.last_update_success
+
+
+async def test_unreadable_bills_do_not_stop_the_sync(
+    hass: HomeAssistant, portal: FakePortal, entry: MockConfigEntry
+) -> None:
+    bill = make_bill(date(2026, 8, 21), date(2026, 9, 5), 360, 61.0)
+    del bill["serviceLocations"][0]["readings"][0]["presentReadDate"]
+    portal.bills = [bill]
+    await setup(hass, entry)
+    assert entry.runtime_data.last_update_success
+    assert await hours(hass, COST_ID) == priced(await hours(hass), "r_1")

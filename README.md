@@ -33,14 +33,17 @@ It provides:
 Home Assistant does not allow a fixed price on imported statistics, so the
 integration calculates the cost of each hour itself:
 
-- It uses NOVEC's published residential rates for the day of use: delivery,
-  supply and the power cost adjustment. The monthly service charge is spread
-  evenly over the hours of the month. Taxes are not included.
-- The default is schedule R-1. Under **Settings → Devices & services → NOVEC
-  SmartHub → Configure**, choose R-1-EV or turn costs off.
-- Usage from before 2026 has no cost.
-- The rates are in `custom_components/novec/rates.py`. When NOVEC changes them,
-  the integration needs an update.
+- **Billed usage** adds up to the bill. When NOVEC posts a bill, the integration
+  reads its total and meter reading dates from SmartHub and divides the total,
+  including taxes and any Operation Round Up donation, over the hours of that
+  period. Billing periods run between meter readings, not calendar months.
+- **Usage since the last bill** is an estimate. It uses NOVEC's published rates,
+  including a share of the monthly service charge, adjusted by how the last three
+  bills compared with them.
+- The published rates default to schedule R-1. Under **Settings → Devices &
+  services → NOVEC SmartHub → Configure**, choose R-1-EV or turn costs off.
+- The rates are in `custom_components/novec/rates.py`. After a rate change the
+  estimates are off until the integration is updated or new bills are posted.
 
 ## Important limitations
 

@@ -2,7 +2,8 @@
 
 Sources: the R-1 and R-1-EV schedules on https://www.novec.com (About NOVEC,
 Regulated Rates) and the notices on the PCA page. Add a RatePeriod to both
-schedules whenever NOVEC changes a rate. Taxes are not included.
+schedules whenever NOVEC changes a rate. Taxes are not included. Posted bills
+correct for both, see billing.py.
 """
 
 from __future__ import annotations
@@ -29,7 +30,8 @@ class RatePeriod:
     power_cost_adjustment: float
 
 
-# The power cost adjustment before 2026 is not known, so older usage has no cost.
+# The power cost adjustment before 2026 is not known, so older usage has a cost
+# only where there is a bill.
 SCHEDULES: Final[dict[str, tuple[RatePeriod, ...]]] = {
     "r_1": (
         RatePeriod(date(2026, 1, 1), 21.30, 0.01348, 0.09731, 0.09731, 0.01320),
@@ -42,15 +44,19 @@ SCHEDULES: Final[dict[str, tuple[RatePeriod, ...]]] = {
 }
 
 
-def hourly_cost(schedule: str, start: datetime, energy_kwh: float) -> float | None:
+def hourly_cost(
+    schedule: str, start: datetime, energy_kwh: float, rates_on: date | None = None
+) -> float | None:
     """Return the cost of one hour, or None if its rates are not known.
 
-    The monthly service charge is spread evenly over the hours of the month.
+    Uses the rates of another day if rates_on is given. The monthly service
+    charge is spread evenly over the hours of the month.
     """
     local = start.astimezone(UTILITY_TIME_ZONE)
+    rates_on = rates_on or local.date()
     period = None
     for candidate in SCHEDULES[schedule]:
-        if candidate.effective <= local.date():
+        if candidate.effective <= rates_on:
             period = candidate
     if period is None:
         return None

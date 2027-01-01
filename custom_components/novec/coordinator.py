@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, timedelta
 import logging
 from typing import Any
 
@@ -18,12 +18,15 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util import dt as dt_util
 
 from .api import NovecApiClient, NovecAuthenticationError
+from .billing import Bill, merge_bills
 from .const import (
     BACKFILL_DAYS,
     BACKFILL_EMPTY_WINDOWS,
     BACKFILL_MAX_FAILURES,
     BACKFILL_PAUSE_SECONDS,
     BACKFILL_STORAGE_VERSION,
+    BILLS_INTERVAL,
+    BILLS_STORAGE_VERSION,
     CONF_ACCOUNT_NUMBER,
     CONF_RATE_SCHEDULE,
     CONF_SERVICE_LOCATION,
@@ -38,7 +41,6 @@ from .const import (
 )
 from .parser import NovecApiError, UsageInterval
 from .statistics import (
-    EPOCH,
     HourUsage,
     async_last_hour,
     async_store_cost,
@@ -64,6 +66,11 @@ class NovecUsageData:
 def backfill_store(hass: HomeAssistant, entry_id: str) -> Store[dict[str, Any]]:
     """Return the store that remembers how far back history was read."""
     return Store(hass, BACKFILL_STORAGE_VERSION, f"{DOMAIN}.{entry_id}.backfill")
+
+
+def bills_store(hass: HomeAssistant, entry_id: str) -> Store[list[dict[str, Any]]]:
+    """Return the store that keeps the bills for when SmartHub has no answer."""
+    return Store(hass, BILLS_STORAGE_VERSION, f"{DOMAIN}.{entry_id}.bills")
 
 
 class NovecDataUpdateCoordinator(DataUpdateCoordinator[NovecUsageData | None]):
@@ -96,8 +103,11 @@ class NovecDataUpdateCoordinator(DataUpdateCoordinator[NovecUsageData | None]):
         self._rate_schedule: str = entry.options.get(
             CONF_RATE_SCHEDULE, DEFAULT_RATE_SCHEDULE
         )
-        # Price everything after a start, in case the rates or options changed.
-        self._price_everything = True
+        # Also price once after a start, in case the rates or options changed.
+        self._cost_outdated = True
+        self._bills: list[Bill] | None = None
+        self._bills_read: datetime | None = None
+        self._bills_store = bills_store(hass, entry.entry_id)
         self._backfill_store = backfill_store(hass, entry.entry_id)
         self._failures = 0
         self._login_rejections = 0
@@ -135,21 +145,49 @@ class NovecDataUpdateCoordinator(DataUpdateCoordinator[NovecUsageData | None]):
 
         self._failures = 0
         self._login_rejections = 0
-        if await self._async_backfill(today, recent_start, restart=last_hour is None):
-            self._price_everything = True
+        await self._async_backfill(today, recent_start, restart=last_hour is None)
         if self._rate_schedule != RATE_SCHEDULE_NONE:
-            since = EPOCH
-            if not self._price_everything:
-                since = datetime.combine(first_day, time(), UTILITY_TIME_ZONE)
+            await self._async_update_cost()
+        return latest
+
+    async def _async_update_cost(self) -> None:
+        """Price the stored usage if it or the bills changed."""
+        if self._bills is None:
+            self._bills = [
+                Bill.from_dict(bill)
+                for bill in await self._bills_store.async_load() or []
+            ]
+        now = dt_util.utcnow()
+        if self._bills_read is None or now - self._bills_read >= BILLS_INTERVAL:
+            try:
+                new = await self._client.async_fetch_bills(
+                    now - timedelta(days=BACKFILL_DAYS)
+                )
+            except NovecApiError as err:
+                _LOGGER.warning("Could not read NOVEC bills: %s", err)
+            else:
+                self._bills_read = now
+                bills = merge_bills(self._bills, new)
+                if bills != self._bills:
+                    self._bills = bills
+                    self._cost_outdated = True
+                    await self._bills_store.async_save(
+                        [bill.as_dict() for bill in bills]
+                    )
+        if self._cost_outdated:
             await async_store_cost(
                 self.hass,
                 self._metadata,
                 self._cost_metadata,
                 self._rate_schedule,
-                since,
+                self._bills,
             )
-            self._price_everything = False
-        return latest
+            self._cost_outdated = False
+
+    async def _async_store_hours(self, hours: dict[datetime, HourUsage]) -> None:
+        """Store usage and remember whether its cost has to be updated."""
+        if await async_store_hours(self.hass, self._metadata, hours):
+            self._cost_outdated = True
 
     async def _async_sync_recent(self, today: date, first_day: date) -> NovecUsageData:
         """Read the days since first_day."""
@@ -161,7 +199,7 @@ class NovecDataUpdateCoordinator(DataUpdateCoordinator[NovecUsageData | None]):
         if not intervals:
             raise NovecApiError("SmartHub returned no electric usage")
 
-        await async_store_hours(self.hass, self._metadata, hourly_usage(intervals))
+        await self._async_store_hours(hourly_usage(intervals))
 
         newest = max(intervals, key=lambda interval: interval.start)
         return NovecUsageData(
@@ -178,17 +216,16 @@ class NovecDataUpdateCoordinator(DataUpdateCoordinator[NovecUsageData | None]):
 
     async def _async_backfill(
         self, today: date, recent_start: date, *, restart: bool
-    ) -> bool:
+    ) -> None:
         """Read older usage once, newest first, until SmartHub has no more.
 
-        Returns whether it stored any. Progress is kept after an error, and the
-        next sync continues from there.
+        Progress is kept after an error, and the next sync continues from there.
         """
         progress = None if restart else await self._backfill_store.async_load()
         if progress is None:
             progress = {"next_day": recent_start.isoformat(), "failures": 0}
         if progress["next_day"] is None:
-            return False
+            return
 
         # The last day that has not been read yet is the one before next_day.
         next_day: date | None = date.fromisoformat(progress["next_day"])
@@ -216,14 +253,13 @@ class NovecDataUpdateCoordinator(DataUpdateCoordinator[NovecUsageData | None]):
                 _LOGGER.warning("Giving up on older NOVEC usage")
                 next_day = None
 
-        await async_store_hours(self.hass, self._metadata, hours)
+        await self._async_store_hours(hours)
         await self._backfill_store.async_save(
             {
                 "next_day": next_day.isoformat() if next_day else None,
                 "failures": failures,
             }
         )
-        return bool(hours)
 
     async def _async_fetch(
         self, first_day: date, last_day: date
