@@ -2,43 +2,52 @@
 
 from __future__ import annotations
 
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
+from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.storage import Store
 
-from .api import NovecApiClient
-from .const import CONF_ACCOUNT_NUMBER, CONF_SERVICE_LOCATION, DOMAIN, PLATFORMS
-from .coordinator import NovecDataUpdateCoordinator
+from .const import DOMAIN
+from .coordinator import NovecConfigEntry, NovecDataUpdateCoordinator, backfill_store
 
-NovecConfigEntry = ConfigEntry
+PLATFORMS = [Platform.SENSOR]
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: NovecConfigEntry) -> bool:
     """Set up NOVEC SmartHub from a config entry."""
-    client = NovecApiClient(
-        session=async_get_clientsession(hass),
-        username=entry.data[CONF_USERNAME],
-        password=entry.data[CONF_PASSWORD],
-        account_number=entry.data[CONF_ACCOUNT_NUMBER],
-        service_location=entry.data[CONF_SERVICE_LOCATION],
-    )
-    coordinator = NovecDataUpdateCoordinator(hass, entry, client)
-
-    await coordinator.async_load_cache()
-    await coordinator.async_config_entry_first_refresh()
-
+    coordinator = NovecDataUpdateCoordinator(hass, entry)
     entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    entry.async_on_unload(entry.add_update_listener(_async_update_listener))
+    # The first sync reads up to two years of usage, and SmartHub may be down.
+    # Neither should hold up Home Assistant; the coordinator retries by itself.
+    entry.async_create_background_task(
+        hass, coordinator.async_refresh(), f"{DOMAIN} first sync"
+    )
     return True
-
-
-async def _async_update_listener(hass: HomeAssistant, entry: NovecConfigEntry) -> None:
-    """Reload the integration after its settings change."""
-    await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: NovecConfigEntry) -> bool:
     """Unload a NOVEC SmartHub config entry."""
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: NovecConfigEntry) -> None:
+    """Forget the backfill progress, but keep the recorded statistics."""
+    await backfill_store(hass, entry.entry_id).async_remove()
+
+
+async def async_migrate_entry(hass: HomeAssistant, entry: NovecConfigEntry) -> bool:
+    """Migrate an entry from an older release."""
+    if entry.version > 1:
+        return False
+    if entry.minor_version < 2:
+        # The cumulative sensor counted usage twice. Statistics replace it.
+        registry = er.async_get(hass)
+        entity_id = registry.async_get_entity_id(
+            "sensor", DOMAIN, f"{entry.entry_id}_electricity_consumption"
+        )
+        if entity_id:
+            registry.async_remove(entity_id)
+        await Store(hass, 1, f"{DOMAIN}.{entry.entry_id}").async_remove()
+        hass.config_entries.async_update_entry(entry, minor_version=2)
+    return True
