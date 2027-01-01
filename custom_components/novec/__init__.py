@@ -8,7 +8,12 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.storage import Store
 
 from .const import DOMAIN
-from .coordinator import NovecConfigEntry, NovecDataUpdateCoordinator, backfill_store
+from .coordinator import (
+    NovecConfigEntry,
+    NovecDataUpdateCoordinator,
+    backfill_store,
+    bills_store,
+)
 
 PLATFORMS = [Platform.SENSOR]
 
@@ -32,8 +37,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: NovecConfigEntry) -> bo
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: NovecConfigEntry) -> None:
-    """Forget the backfill progress, but keep the recorded statistics."""
+    """Forget what the entry stored, but keep the recorded statistics."""
     await backfill_store(hass, entry.entry_id).async_remove()
+    await bills_store(hass, entry.entry_id).async_remove()
 
 
 async def async_migrate_entry(hass: HomeAssistant, entry: NovecConfigEntry) -> bool:

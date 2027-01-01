@@ -69,6 +69,9 @@ def parse_usage_response(
     if not isinstance(electric_data, list):
         raise NovecApiError("SmartHub response did not include electric data")
 
+    _LOGGER.debug(
+        "SmartHub returned %s", [section.get("type") for section in electric_data]
+    )
     intervals: list[UsageInterval] = []
     for section in electric_data:
         if section.get("type") != "USAGE":

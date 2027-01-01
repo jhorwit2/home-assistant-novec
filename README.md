@@ -7,8 +7,9 @@ Energy dashboard can use it.
 It provides:
 
 - **NOVEC electricity consumption** — an hourly `kWh` statistic for
-  **Energy → Grid consumption**. It is a statistic, not a sensor, so it does not
-  appear in the list of entities.
+  **Energy → Grid consumption**. It and the cost are statistics, not sensors, so
+  they do not appear in the list of entities.
+- **NOVEC electricity cost** — the matching hourly cost in dollars.
 - **Latest interval power** — the average power (W) across the newest reported
   interval.
 - **Latest data** — the time up to which NOVEC has reported usage.
@@ -26,6 +27,23 @@ It provides:
 - When NOVEC can't be reached, the sensors keep their last values and the sync
   tries again by itself. When NOVEC refuses the login three times in a row, Home
   Assistant asks for a new password.
+
+## How cost works
+
+Home Assistant does not allow a fixed price on imported statistics, so the
+integration calculates the cost of each hour itself:
+
+- **Billed usage** adds up to the bill. When NOVEC posts a bill, the integration
+  reads its total and meter reading dates from SmartHub and divides the total,
+  including taxes and any Operation Round Up donation, over the hours of that
+  period. Billing periods run between meter readings, not calendar months.
+- **Usage since the last bill** is an estimate. It uses NOVEC's published rates,
+  including a share of the monthly service charge, adjusted by how the last three
+  bills compared with them.
+- The published rates default to schedule R-1. Under **Settings → Devices &
+  services → NOVEC SmartHub → Configure**, choose R-1-EV or turn costs off.
+- The rates are in `custom_components/novec/rates.py`. After a rate change the
+  estimates are off until the integration is updated or new bills are posted.
 
 ## Important limitations
 
@@ -62,7 +80,8 @@ Energy dashboard:
    your account and service location after sign-in. If your login has more than
    one electric account, it asks you to choose one.
 3. After a few minutes, add **NOVEC electricity consumption** under **Settings →
-   Dashboards → Energy → Grid consumption**.
+   Dashboards → Energy → Grid consumption**. To show the cost, choose **Use an
+   entity tracking the total costs** there and pick **NOVEC electricity cost**.
 
 Never commit your SmartHub credentials or account information.
 

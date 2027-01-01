@@ -36,6 +36,8 @@ class FakePortal:
         # Uses 0.25 kWh in every interval from first_data up to data_until.
         self.first_data = datetime(2026, 8, 20)
         self.data_until = datetime(2026, 9, 10, 23, 0)
+        self.bills: list[dict[str, Any]] = []
+        self.bills_status = 200
         self.overrides: dict[datetime, float] = {}
 
     def app(self) -> web.Application:
@@ -43,6 +45,7 @@ class FakePortal:
         app.router.add_post("/services/oauth/auth/v2", self._login)
         app.router.add_get("/services/secured/user-data", self._user_data)
         app.router.add_post("/services/secured/utility-usage/poll", self._poll)
+        app.router.add_get("/services/secured/billing/history", self._bills)
         return app
 
     def expire_session(self) -> None:
@@ -78,6 +81,14 @@ class FakePortal:
             ]
         )
 
+    async def _bills(self, request: web.Request) -> web.Response:
+        if not self._authorized(request):
+            return web.Response(status=401)
+        if self.bills_status != 200:
+            return web.Response(status=self.bills_status)
+        assert request.query["account"] == ACCOUNT
+        return web.json_response([{"billOverviews": self.bills}])
+
     async def _poll(self, request: web.Request) -> web.Response:
         if not self._authorized(request):
             return web.Response(status=401)
@@ -111,6 +122,45 @@ class FakePortal:
                 "data": {"ELECTRIC": [{"type": "USAGE", "series": series}]},
             }
         )
+
+
+def make_bill(
+    read_from: date, read_to: date, kwh: float, amount: float, billed: int = 0
+) -> dict[str, Any]:
+    """Return an invented bill in SmartHub's format."""
+
+    def midnight(day: date) -> int:
+        start = datetime(day.year, day.month, day.day, tzinfo=UTILITY_TIME_ZONE)
+        return int(start.timestamp() * 1000)
+
+    def charge(kind: str, value: float, location: str | None = LOCATION) -> dict:
+        return {"chargeType": kind, "chargeAmount": value, "serviceLocation": location}
+
+    return {
+        "billingDate": midnight(read_to) + billed,
+        "originalBillAmount": amount,
+        "charges": [
+            charge("SERVICE", 20),
+            charge("USAGE", amount - 27),
+            charge("TAX", 6.5),
+            charge("OTHER", 0.5, None),
+            charge("TRANSACTION_INQUIRY_FOR_A_BILLING", 90),
+            charge("PAYMENT", -90),
+            charge("USAGE", 1000, "another location"),
+        ],
+        "serviceLocations": [
+            {
+                "serviceLocation": LOCATION,
+                "readings": [
+                    {
+                        "previousReadDate": midnight(read_from),
+                        "presentReadDate": midnight(read_to),
+                        "usage": kwh,
+                    }
+                ],
+            }
+        ],
+    }
 
 
 @pytest.fixture

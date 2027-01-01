@@ -7,12 +7,13 @@ module so the rest of the integration remains independent of its wire format.
 from __future__ import annotations
 
 import asyncio
-from datetime import date
+from datetime import date, datetime
 import time
 from typing import Any
 
 from aiohttp import ClientError, ClientSession, ClientTimeout
 
+from .billing import Bill, parse_bills_response
 from .const import API_BASE_URL, UTILITY_TIME_ZONE
 from .parser import (
     DiscoveredAccount,
@@ -121,6 +122,19 @@ class NovecApiClient:
             except NovecDataPendingError:
                 continue
         raise NovecApiError("usage data was not ready in time")
+
+    async def async_fetch_bills(self, since: datetime) -> list[Bill]:
+        """Return the bills posted since an instant, oldest first."""
+        payload = await self._async_request(
+            "GET",
+            "/services/secured/billing/history",
+            params={
+                "account": self._account_number,
+                "start": str(int(since.timestamp() * 1000)),
+                "end": str(int(time.time() * 1000)),
+            },
+        )
+        return parse_bills_response(payload, self._service_location)
 
     async def async_discover_accounts(self) -> list[DiscoveredAccount]:
         """Discover electric account/service-location pairs for this login."""

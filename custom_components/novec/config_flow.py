@@ -9,16 +9,22 @@ import voluptuous as vol
 
 from homeassistant import config_entries
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
+from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
+from homeassistant.helpers.selector import SelectSelector, SelectSelectorConfig
 
 from .api import NovecApiClient, NovecAuthenticationError
 from .const import (
     CONF_ACCOUNT_NUMBER,
     CONF_ACCOUNT_SELECTION,
+    CONF_RATE_SCHEDULE,
     CONF_SERVICE_LOCATION,
+    DEFAULT_RATE_SCHEDULE,
     DOMAIN,
+    RATE_SCHEDULE_NONE,
 )
 from .parser import DiscoveredAccount, NovecApiError
+from .rates import SCHEDULES
 
 
 class NovecConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -26,6 +32,14 @@ class NovecConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     VERSION = 1
     MINOR_VERSION = 2
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(
+        config_entry: config_entries.ConfigEntry,
+    ) -> NovecOptionsFlow:
+        """Return the options flow."""
+        return NovecOptionsFlow()
 
     def __init__(self) -> None:
         """Initialize temporary config-flow state."""
@@ -142,4 +156,33 @@ class NovecConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 CONF_ACCOUNT_NUMBER: account.account_number,
                 CONF_SERVICE_LOCATION: account.service_location,
             },
+        )
+
+
+class NovecOptionsFlow(config_entries.OptionsFlowWithReload):
+    """Let the user choose how usage is priced."""
+
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> config_entries.ConfigFlowResult:
+        """Ask for the rate schedule."""
+        if user_input is not None:
+            return self.async_create_entry(data=user_input)
+        return self.async_show_form(
+            step_id="init",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        CONF_RATE_SCHEDULE,
+                        default=self.config_entry.options.get(
+                            CONF_RATE_SCHEDULE, DEFAULT_RATE_SCHEDULE
+                        ),
+                    ): SelectSelector(
+                        SelectSelectorConfig(
+                            options=[*SCHEDULES, RATE_SCHEDULE_NONE],
+                            translation_key=CONF_RATE_SCHEDULE,
+                        )
+                    )
+                }
+            ),
         )
