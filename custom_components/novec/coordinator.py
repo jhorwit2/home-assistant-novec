@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 import logging
 from typing import Any
 
@@ -25,20 +25,26 @@ from .const import (
     BACKFILL_PAUSE_SECONDS,
     BACKFILL_STORAGE_VERSION,
     CONF_ACCOUNT_NUMBER,
+    CONF_RATE_SCHEDULE,
     CONF_SERVICE_LOCATION,
+    DEFAULT_RATE_SCHEDULE,
     DOMAIN,
     FIRST_RETRY_DELAY,
     LOGIN_REJECTIONS_BEFORE_REAUTH,
+    RATE_SCHEDULE_NONE,
     UPDATE_INTERVAL,
     UTILITY_TIME_ZONE,
     WINDOW_DAYS,
 )
 from .parser import NovecApiError, UsageInterval
 from .statistics import (
+    EPOCH,
     HourUsage,
     async_last_hour,
+    async_store_cost,
     async_store_hours,
     consumption_metadata,
+    cost_metadata,
     hourly_usage,
 )
 
@@ -84,6 +90,14 @@ class NovecDataUpdateCoordinator(DataUpdateCoordinator[NovecUsageData | None]):
         self._metadata = consumption_metadata(
             entry.data[CONF_ACCOUNT_NUMBER], entry.data[CONF_SERVICE_LOCATION]
         )
+        self._cost_metadata = cost_metadata(
+            entry.data[CONF_ACCOUNT_NUMBER], entry.data[CONF_SERVICE_LOCATION]
+        )
+        self._rate_schedule: str = entry.options.get(
+            CONF_RATE_SCHEDULE, DEFAULT_RATE_SCHEDULE
+        )
+        # Price everything after a start, in case the rates or options changed.
+        self._price_everything = True
         self._backfill_store = backfill_store(hass, entry.entry_id)
         self._failures = 0
         self._login_rejections = 0
@@ -102,7 +116,12 @@ class NovecDataUpdateCoordinator(DataUpdateCoordinator[NovecUsageData | None]):
             # A SmartHub session ends long before the next sync is due.
             await self._client.async_authenticate()
             last_hour = await async_last_hour(self.hass, self._metadata["statistic_id"])
-            latest = await self._async_sync_recent(today, recent_start, last_hour)
+            first_day = recent_start
+            if last_hour is not None:
+                last_day = last_hour.astimezone(UTILITY_TIME_ZONE).date()
+                oldest = today - timedelta(days=BACKFILL_DAYS)
+                first_day = max(min(recent_start, last_day), oldest)
+            latest = await self._async_sync_recent(today, first_day)
         except NovecAuthenticationError as err:
             self._login_rejections += 1
             if self._login_rejections >= LOGIN_REJECTIONS_BEFORE_REAUTH:
@@ -116,19 +135,24 @@ class NovecDataUpdateCoordinator(DataUpdateCoordinator[NovecUsageData | None]):
 
         self._failures = 0
         self._login_rejections = 0
-        await self._async_backfill(today, recent_start, restart=last_hour is None)
+        if await self._async_backfill(today, recent_start, restart=last_hour is None):
+            self._price_everything = True
+        if self._rate_schedule != RATE_SCHEDULE_NONE:
+            since = EPOCH
+            if not self._price_everything:
+                since = datetime.combine(first_day, time(), UTILITY_TIME_ZONE)
+            await async_store_cost(
+                self.hass,
+                self._metadata,
+                self._cost_metadata,
+                self._rate_schedule,
+                since,
+            )
+            self._price_everything = False
         return latest
 
-    async def _async_sync_recent(
-        self, today: date, recent_start: date, last_hour: datetime | None
-    ) -> NovecUsageData:
-        """Read the recent days, and everything since the last sync if that is longer."""
-        first_day = recent_start
-        if last_hour is not None:
-            last_day = last_hour.astimezone(UTILITY_TIME_ZONE).date()
-            oldest = today - timedelta(days=BACKFILL_DAYS)
-            first_day = max(min(recent_start, last_day), oldest)
-
+    async def _async_sync_recent(self, today: date, first_day: date) -> NovecUsageData:
+        """Read the days since first_day."""
         intervals: list[UsageInterval] = []
         while first_day <= today:
             last_day = min(first_day + timedelta(days=WINDOW_DAYS - 1), today)
@@ -154,16 +178,17 @@ class NovecDataUpdateCoordinator(DataUpdateCoordinator[NovecUsageData | None]):
 
     async def _async_backfill(
         self, today: date, recent_start: date, *, restart: bool
-    ) -> None:
+    ) -> bool:
         """Read older usage once, newest first, until SmartHub has no more.
 
-        Progress is kept after an error, and the next sync continues from there.
+        Returns whether it stored any. Progress is kept after an error, and the
+        next sync continues from there.
         """
         progress = None if restart else await self._backfill_store.async_load()
         if progress is None:
             progress = {"next_day": recent_start.isoformat(), "failures": 0}
         if progress["next_day"] is None:
-            return
+            return False
 
         # The last day that has not been read yet is the one before next_day.
         next_day: date | None = date.fromisoformat(progress["next_day"])
@@ -198,6 +223,7 @@ class NovecDataUpdateCoordinator(DataUpdateCoordinator[NovecUsageData | None]):
                 "failures": failures,
             }
         )
+        return bool(hours)
 
     async def _async_fetch(
         self, first_day: date, last_day: date

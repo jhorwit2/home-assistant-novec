@@ -31,5 +31,24 @@
       "reauth_successful": "The NOVEC login was updated.",
       "wrong_account": "This login does not have access to the NOVEC account that is set up here."
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "data": {
+          "rate_schedule": "Rate schedule"
+        },
+        "description": "Your bill shows the schedule. Costs use NOVEC's published rates, including the monthly service charge, and leave out taxes. Changing the schedule prices all stored usage again."
+      }
+    }
+  },
+  "selector": {
+    "rate_schedule": {
+      "options": {
+        "r_1": "Residential (R-1)",
+        "r_1_ev": "Residential electric vehicle (R-1-EV)",
+        "none": "Do not calculate costs"
+      }
+    }
   }
 }

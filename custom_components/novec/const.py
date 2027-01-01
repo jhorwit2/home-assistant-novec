@@ -9,6 +9,9 @@ DOMAIN: Final = "novec"
 CONF_ACCOUNT_NUMBER: Final = "account_number"
 CONF_ACCOUNT_SELECTION: Final = "account_selection"
 CONF_SERVICE_LOCATION: Final = "service_location"
+CONF_RATE_SCHEDULE: Final = "rate_schedule"
+RATE_SCHEDULE_NONE: Final = "none"
+DEFAULT_RATE_SCHEDULE: Final = "r_1"
 
 API_BASE_URL: Final = "https://novec.smarthub.coop"
 # SmartHub labels intervals with NOVEC's wall clock, wherever Home Assistant is.

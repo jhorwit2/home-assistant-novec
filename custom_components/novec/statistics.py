@@ -7,7 +7,8 @@ readings never add up twice.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+import asyncio
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import re
@@ -24,6 +25,7 @@ from homeassistant.components.recorder.statistics import (
     get_last_statistics,
     statistics_during_period,
 )
+from homeassistant.components.recorder.tasks import SynchronizeTask
 from homeassistant.const import UnitOfEnergy
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
@@ -31,10 +33,11 @@ from homeassistant.util.unit_conversion import EnergyConverter
 
 from .const import DOMAIN
 from .parser import HOUR, UsageInterval
+from .rates import hourly_cost
 
 EPOCH = dt_util.utc_from_timestamp(0)
 # Smaller differences are floating-point noise, not a corrected reading.
-TOLERANCE_KWH = 0.00001
+TOLERANCE = 0.00001
 
 
 @dataclass
@@ -65,22 +68,49 @@ def consumption_metadata(
     account_number: str, service_location: str
 ) -> StatisticMetaData:
     """Describe the consumption statistic of one service location."""
-    location = re.sub(r"[^a-z0-9]+", "_", service_location.lower()).strip("_")
     return StatisticMetaData(
         mean_type=StatisticMeanType.NONE,
         has_sum=True,
         name=f"NOVEC electricity consumption ••••{account_number[-4:]}",
         source=DOMAIN,
-        statistic_id=f"{DOMAIN}:electricity_consumption_{location}",
+        statistic_id=f"{DOMAIN}:electricity_consumption_{_slug(service_location)}",
         unit_class=EnergyConverter.UNIT_CLASS,
         unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
     )
 
 
+def cost_metadata(account_number: str, service_location: str) -> StatisticMetaData:
+    """Describe the cost statistic of one service location."""
+    return StatisticMetaData(
+        mean_type=StatisticMeanType.NONE,
+        has_sum=True,
+        name=f"NOVEC electricity cost ••••{account_number[-4:]}",
+        source=DOMAIN,
+        statistic_id=f"{DOMAIN}:electricity_cost_{_slug(service_location)}",
+        unit_class=None,
+        unit_of_measurement="USD",
+    )
+
+
+def _slug(service_location: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", service_location.lower()).strip("_")
+
+
+async def async_wait_for_recorder(hass: HomeAssistant) -> None:
+    """Wait until the recorder has saved everything queued so far.
+
+    Recorder.async_block_till_done is not enough. It returns at once when the
+    queue is empty, even if the last import is still being written.
+    """
+    future: asyncio.Future[None] = hass.loop.create_future()
+    get_instance(hass).queue_task(SynchronizeTask(future))
+    await future
+
+
 async def async_last_hour(hass: HomeAssistant, statistic_id: str) -> datetime | None:
     """Return the newest stored hour, or None if nothing is stored."""
     recorder = get_instance(hass)
-    await recorder.async_block_till_done()
+    await async_wait_for_recorder(hass)
     last = await recorder.async_add_executor_job(
         get_last_statistics, hass, 1, statistic_id, False, {"sum"}
     )
@@ -90,65 +120,101 @@ async def async_last_hour(hass: HomeAssistant, statistic_id: str) -> datetime | 
 
 
 async def async_store_hours(
-    hass: HomeAssistant, metadata: StatisticMetaData, hours: dict[datetime, HourUsage]
+    hass: HomeAssistant,
+    metadata: StatisticMetaData,
+    hours: Mapping[datetime, HourUsage],
 ) -> None:
-    """Insert or replace hours and wait until they are saved.
+    """Insert or replace hours of usage and wait until they are saved."""
+    await _async_merge(
+        hass,
+        metadata,
+        {start: (hour.energy_kwh, hour.complete) for start, hour in hours.items()},
+    )
+
+
+async def async_store_cost(
+    hass: HomeAssistant,
+    consumption: StatisticMetaData,
+    cost: StatisticMetaData,
+    schedule: str,
+    since: datetime,
+) -> None:
+    """Price the stored usage from one hour on."""
+    await async_wait_for_recorder(hass)
+    costs: dict[datetime, tuple[float, bool]] = {}
+    for row in await _async_read(hass, consumption["statistic_id"], since, None):
+        start = dt_util.utc_from_timestamp(row["start"])
+        amount = hourly_cost(schedule, start, row.get("state") or 0.0)
+        if amount is not None:
+            costs[start] = (amount, True)
+    await _async_merge(hass, cost, costs)
+
+
+async def _async_read(
+    hass: HomeAssistant, statistic_id: str, start: datetime, end: datetime | None
+) -> list[StatisticsRow]:
+    """Read the stored hours of a statistic."""
+    rows = await get_instance(hass).async_add_executor_job(
+        statistics_during_period,
+        hass,
+        start,
+        end,
+        {statistic_id},
+        "hour",
+        None,
+        {"state", "sum"},
+    )
+    return rows.get(statistic_id, [])
+
+
+async def _async_merge(
+    hass: HomeAssistant,
+    metadata: StatisticMetaData,
+    hours: Mapping[datetime, tuple[float, bool]],
+) -> None:
+    """Insert or replace hours, given as their value and whether it is complete.
 
     Statistics hold a running total, so a change to one hour also moves the
     total of every stored hour after it.
     """
     if not hours:
         return
-    recorder = get_instance(hass)
-    await recorder.async_block_till_done()
+    await async_wait_for_recorder(hass)
     statistic_id = metadata["statistic_id"]
 
-    async def async_read(start: datetime, end: datetime | None) -> list[StatisticsRow]:
-        rows = await recorder.async_add_executor_job(
-            statistics_during_period,
-            hass,
-            start,
-            end,
-            {statistic_id},
-            "hour",
-            None,
-            {"state", "sum"},
-        )
-        return rows.get(statistic_id, [])
-
     first = min(hours)
-    before = await async_read(first - HOUR, first) or await async_read(EPOCH, first)
+    before = await _async_read(
+        hass, statistic_id, first - HOUR, first
+    ) or await _async_read(hass, statistic_id, EPOCH, first)
     total = (before[-1].get("sum") or 0.0) if before else 0.0
     stored = {
         dt_util.utc_from_timestamp(row["start"]): (
             row.get("state") or 0.0,
             row.get("sum") or 0.0,
         )
-        for row in await async_read(first, None)
+        for row in await _async_read(hass, statistic_id, first, None)
     }
 
     changed: list[StatisticData] = []
     for start in sorted(hours.keys() | stored.keys()):
         old = stored.get(start)
-        new = hours.get(start)
-        if new is None:
-            assert old is not None
-            energy = old[0]
-        elif old is not None and not new.complete and new.energy_kwh < old[0]:
-            # Part of an hour that was already stored in full.
-            energy = old[0]
+        if start not in hours:
+            value = stored[start][0]
         else:
-            energy = new.energy_kwh
-        total += energy
+            value, complete = hours[start]
+            if old is not None and not complete:
+                # Part of an hour must not replace one that was stored in full.
+                value = max(value, old[0])
+        total += value
         if (
             old is None
-            or abs(old[0] - energy) > TOLERANCE_KWH
-            or abs(old[1] - total) > TOLERANCE_KWH
+            or abs(old[0] - value) > TOLERANCE
+            or abs(old[1] - total) > TOLERANCE
         ):
             changed.append(
-                StatisticData(start=start, state=round(energy, 6), sum=round(total, 6))
+                StatisticData(start=start, state=round(value, 6), sum=round(total, 6))
             )
 
     if changed:
         async_add_external_statistics(hass, metadata, changed)
-        await recorder.async_block_till_done()
+        await async_wait_for_recorder(hass)
