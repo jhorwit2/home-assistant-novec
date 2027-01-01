@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
+from itertools import pairwise
+import logging
 from typing import Any
 from zoneinfo import ZoneInfo
+
+_LOGGER = logging.getLogger(__name__)
+
+HOUR = timedelta(hours=1)
 
 
 class NovecApiError(Exception):
@@ -33,38 +39,33 @@ class DiscoveredAccount:
 class UsageInterval:
     """One energy interval returned by NOVEC SmartHub."""
 
-    meter_id: str
     start: datetime
-    end: datetime
+    duration: timedelta
     energy_kwh: float
-
-    @property
-    def key(self) -> str:
-        """Return a stable key for de-duplicating a meter interval."""
-        return f"{self.meter_id}:{int(self.start.timestamp())}"
 
     @property
     def average_power_w(self) -> float:
         """Return average power for this interval."""
-        duration_hours = (self.end - self.start).total_seconds() / 3600
-        if duration_hours <= 0:
-            return 0
-        return self.energy_kwh * 1000 / duration_hours
+        return self.energy_kwh * 1000 / (self.duration / HOUR)
 
 
 def parse_usage_response(
-    payload: dict[str, Any], utility_timezone: ZoneInfo
+    payload: Any, utility_timezone: ZoneInfo
 ) -> list[UsageInterval]:
     """Transform a completed SmartHub response into energy intervals.
 
-    SmartHub encodes timestamps as Unix milliseconds in the utility's *local*
-    time, rather than UTC. Treat the encoded clock time as a local NOVEC time
-    before converting it to a true UTC-aware datetime.
+    The result is ordered by time and can hold several intervals with the same
+    start, one for each meter.
     """
-    if payload.get("status") != "COMPLETE":
+    if not isinstance(payload, dict):
+        raise NovecApiError("unexpected usage response")
+    status = payload.get("status")
+    if status in ("FAILED", "ERROR"):
+        raise NovecApiError(f"usage request ended with status {status}")
+    if status != "COMPLETE":
         raise NovecDataPendingError("SmartHub usage data is pending")
 
-    electric_data = payload.get("data", {}).get("ELECTRIC", [])
+    electric_data = (payload.get("data") or {}).get("ELECTRIC") or []
     if not isinstance(electric_data, list):
         raise NovecApiError("SmartHub response did not include electric data")
 
@@ -72,32 +73,62 @@ def parse_usage_response(
     for section in electric_data:
         if section.get("type") != "USAGE":
             continue
-        series_list = section.get("series", [])
-        if not isinstance(series_list, list):
-            continue
-        for series_index, series in enumerate(series_list):
-            meter_id = str(series.get("name") or f"meter_{series_index}")
-            raw_points = series.get("data", [])
-            points = [point for point in raw_points if _is_usage_point(point)]
-            points.sort(key=lambda point: point["x"])
-            for index, point in enumerate(points):
-                start = _decode_local_timestamp(point["x"], utility_timezone)
-                if index + 1 < len(points):
-                    end = _decode_local_timestamp(points[index + 1]["x"], utility_timezone)
-                else:
-                    end = start + _interval_duration(points, index)
-                intervals.append(
-                    UsageInterval(
-                        meter_id=meter_id,
-                        start=start,
-                        end=end,
-                        energy_kwh=float(point["y"]),
-                    )
-                )
+        for series in _consumption_series(section):
+            intervals.extend(_parse_series(series, utility_timezone))
+    return sorted(intervals, key=lambda interval: interval.start)
 
-    if not intervals:
-        raise NovecApiError("SmartHub returned no electric usage intervals")
-    return intervals
+
+def _consumption_series(section: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return the series that measure energy taken from the grid.
+
+    A solar account also has series for returned and net energy. Adding those
+    to the consumption would count the same energy twice.
+    """
+    flows: dict[Any, str] = {}
+    for meter in section.get("meters") or []:
+        flow = str(meter.get("flowDirection") or "").upper()
+        flows[meter.get("seriesId")] = flow
+        flows[(meter.get("meterNumber"), meter.get("channel"))] = flow
+
+    with_flow = []
+    for series in section.get("series") or []:
+        flow = flows.get(series.get("name"))
+        if flow is None:
+            flow = flows.get((series.get("meterNumber"), series.get("channel")), "")
+        with_flow.append((flow, series))
+
+    if any(flow == "FORWARD" for flow, _ in with_flow):
+        return [series for flow, series in with_flow if flow in ("FORWARD", "")]
+    return [series for flow, series in with_flow if flow not in ("RETURN", "REVERSE")]
+
+
+def _parse_series(
+    series: dict[str, Any], utility_timezone: ZoneInfo
+) -> list[UsageInterval]:
+    """Parse the points of one meter."""
+    points = [point for point in series.get("data") or [] if _is_usage_point(point)]
+    points.sort(key=lambda point: point["x"])
+    labels = sorted({point["x"] for point in points})
+    # The shortest step is the meter's resolution. A longer one is a gap.
+    duration = min(
+        (timedelta(milliseconds=after - before) for before, after in pairwise(labels)),
+        default=timedelta(minutes=15),
+    )
+    if duration > HOUR:
+        _LOGGER.debug("Ignoring a usage series with a resolution of %s", duration)
+        return []
+
+    by_start: dict[datetime, UsageInterval] = {}
+    for point in points:
+        start = _decode_local_timestamp(point["x"], utility_timezone)
+        if start is None:
+            continue
+        if start in by_start:
+            # When clocks go back, a local time happens twice. Outside that hour
+            # both folds are the same instant and the repeated point replaces.
+            start = _decode_local_timestamp(point["x"], utility_timezone, fold=1)
+        by_start[start] = UsageInterval(start, duration, float(point["y"]))
+    return list(by_start.values())
 
 
 def parse_accounts_response(payload: Any) -> list[DiscoveredAccount]:
@@ -197,16 +228,16 @@ def _string_value(node: dict[str, Any], *keys: str) -> str | None:
     return None
 
 
-def _decode_local_timestamp(value: int | float, utility_timezone: ZoneInfo) -> datetime:
-    """Decode SmartHub's incorrectly-local Unix timestamp."""
-    encoded_clock = datetime.fromtimestamp(value / 1000, tz=timezone.utc)
-    return encoded_clock.replace(tzinfo=None).replace(tzinfo=utility_timezone).astimezone(timezone.utc)
+def _decode_local_timestamp(
+    value: int | float, utility_timezone: ZoneInfo, fold: int = 0
+) -> datetime | None:
+    """Decode a SmartHub timestamp, or return None if that time never happened.
 
-
-def _interval_duration(points: list[dict[str, Any]], index: int) -> timedelta:
-    """Infer an interval duration, using fifteen minutes for a single point."""
-    if index > 0:
-        milliseconds = points[index]["x"] - points[index - 1]["x"]
-        if milliseconds > 0:
-            return timedelta(milliseconds=milliseconds)
-    return timedelta(minutes=15)
+    SmartHub encodes the utility's *local* clock time as if it were UTC. The
+    hour that is skipped when clocks go forward has no matching instant.
+    """
+    clock = datetime.fromtimestamp(value / 1000, tz=UTC).replace(tzinfo=None)
+    instant = clock.replace(tzinfo=utility_timezone, fold=fold).astimezone(UTC)
+    if instant.astimezone(utility_timezone).replace(tzinfo=None) != clock:
+        return None
+    return instant

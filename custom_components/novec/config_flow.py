@@ -2,28 +2,30 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 import voluptuous as vol
 
 from homeassistant import config_entries
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.aiohttp_client import async_create_clientsession
 
-from .api import NovecApiClient, NovecApiError, NovecAuthenticationError
+from .api import NovecApiClient, NovecAuthenticationError
 from .const import (
     CONF_ACCOUNT_NUMBER,
     CONF_ACCOUNT_SELECTION,
     CONF_SERVICE_LOCATION,
     DOMAIN,
 )
-from .parser import DiscoveredAccount
+from .parser import DiscoveredAccount, NovecApiError
 
 
 class NovecConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a NOVEC SmartHub config flow."""
 
     VERSION = 1
+    MINOR_VERSION = 2
 
     def __init__(self) -> None:
         """Initialize temporary config-flow state."""
@@ -36,24 +38,14 @@ class NovecConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Handle the initial setup step."""
         errors: dict[str, str] = {}
         if user_input is not None:
-            client = NovecApiClient(
-                session=async_get_clientsession(self.hass),
-                username=user_input[CONF_USERNAME],
-                password=user_input[CONF_PASSWORD],
-                account_number="",
-                service_location="",
+            accounts, errors = await self._async_sign_in(
+                user_input[CONF_USERNAME], user_input[CONF_PASSWORD]
             )
-            try:
-                accounts = await client.async_discover_accounts()
-            except NovecAuthenticationError:
-                errors["base"] = "invalid_auth"
-            except NovecApiError:
-                errors["base"] = "cannot_connect"
-            else:
+            if not errors:
                 self._credentials = user_input
                 self._accounts = {account.key: account for account in accounts}
                 if len(self._accounts) == 1:
-                    return await self._async_create_entry(next(iter(self._accounts.values())))
+                    return await self._async_create_entry(accounts[0])
                 return await self.async_step_account()
 
         return self.async_show_form(
@@ -88,6 +80,54 @@ class NovecConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 {vol.Required(CONF_ACCOUNT_SELECTION): vol.In(choices)}
             ),
         )
+
+    async def async_step_reauth(
+        self, entry_data: Mapping[str, Any]
+    ) -> config_entries.ConfigFlowResult:
+        """Ask for a new password after SmartHub kept refusing the saved one."""
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> config_entries.ConfigFlowResult:
+        """Check and save a new login for the same account."""
+        entry = self._get_reauth_entry()
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            accounts, errors = await self._async_sign_in(
+                user_input[CONF_USERNAME], user_input[CONF_PASSWORD]
+            )
+            if not errors:
+                if entry.unique_id not in {account.key for account in accounts}:
+                    return self.async_abort(reason="wrong_account")
+                return self.async_update_reload_and_abort(
+                    entry, data_updates=user_input
+                )
+
+        return self.async_show_form(
+            step_id="reauth_confirm",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_USERNAME, default=entry.data[CONF_USERNAME]): str,
+                    vol.Required(CONF_PASSWORD): str,
+                }
+            ),
+            errors=errors,
+        )
+
+    async def _async_sign_in(
+        self, username: str, password: str
+    ) -> tuple[list[DiscoveredAccount], dict[str, str]]:
+        """Return the accounts of a login, or the error to show."""
+        client = NovecApiClient(
+            async_create_clientsession(self.hass), username, password
+        )
+        try:
+            return await client.async_discover_accounts(), {}
+        except NovecAuthenticationError:
+            return [], {"base": "invalid_auth"}
+        except NovecApiError:
+            return [], {"base": "cannot_connect"}
 
     async def _async_create_entry(
         self, account: DiscoveredAccount

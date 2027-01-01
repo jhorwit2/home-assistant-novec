@@ -1,9 +1,17 @@
 {
   "domain": "novec",
   "name": "NOVEC SmartHub",
-  "codeowners": [],
+  "codeowners": [
+    "@jhorwit2"
+  ],
   "config_flow": true,
+  "dependencies": [
+    "recorder"
+  ],
+  "documentation": "https://github.com/jhorwit2/home-assistant-novec",
+  "integration_type": "service",
   "iot_class": "cloud_polling",
+  "issue_tracker": "https://github.com/jhorwit2/home-assistant-novec/issues",
   "requirements": [],
-  "version": "0.1.0"
+  "version": "0.2.0"
 }

@@ -2,63 +2,74 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime
+
 from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
     SensorEntityDescription,
     SensorStateClass,
 )
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import UnitOfEnergy, UnitOfPower
+from homeassistant.const import EntityCategory, UnitOfPower
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceInfo
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
-from .coordinator import NovecDataUpdateCoordinator
+from .coordinator import NovecConfigEntry, NovecDataUpdateCoordinator, NovecUsageData
 
-ENERGY_DESCRIPTION = SensorEntityDescription(
-    key="electricity_consumption",
-    name="Electricity consumption",
-    device_class=SensorDeviceClass.ENERGY,
-    state_class=SensorStateClass.TOTAL_INCREASING,
-    native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-)
-POWER_DESCRIPTION = SensorEntityDescription(
-    key="latest_interval_power",
-    name="Latest interval power",
-    device_class=SensorDeviceClass.POWER,
-    state_class=SensorStateClass.MEASUREMENT,
-    native_unit_of_measurement=UnitOfPower.WATT,
+
+@dataclass(frozen=True, kw_only=True)
+class NovecSensorDescription(SensorEntityDescription):
+    """Describe a NOVEC sensor."""
+
+    value: Callable[[NovecUsageData], float | datetime]
+
+
+SENSORS = (
+    NovecSensorDescription(
+        key="latest_interval_power",
+        name="Latest interval power",
+        device_class=SensorDeviceClass.POWER,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfPower.WATT,
+        value=lambda data: data.latest_power_w,
+    ),
+    NovecSensorDescription(
+        key="latest_data",
+        name="Latest data",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value=lambda data: data.latest_data,
+    ),
 )
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry[NovecDataUpdateCoordinator],
-    async_add_entities: AddEntitiesCallback,
+    entry: NovecConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Set up NOVEC SmartHub sensors."""
     async_add_entities(
-        [
-            NovecEnergySensor(entry.runtime_data, entry, ENERGY_DESCRIPTION),
-            NovecPowerSensor(entry.runtime_data, entry, POWER_DESCRIPTION),
-        ]
+        NovecSensor(entry.runtime_data, entry, description) for description in SENSORS
     )
 
 
 class NovecSensor(CoordinatorEntity[NovecDataUpdateCoordinator], SensorEntity):
-    """Base class for NOVEC SmartHub sensors."""
+    """A value from the newest NOVEC SmartHub interval."""
 
     _attr_has_entity_name = True
-    _attr_suggested_display_precision = 3
+    entity_description: NovecSensorDescription
 
     def __init__(
         self,
         coordinator: NovecDataUpdateCoordinator,
-        entry: ConfigEntry,
-        description: SensorEntityDescription,
+        entry: NovecConfigEntry,
+        description: NovecSensorDescription,
     ) -> None:
         """Initialize a NOVEC sensor."""
         super().__init__(coordinator)
@@ -71,23 +82,18 @@ class NovecSensor(CoordinatorEntity[NovecDataUpdateCoordinator], SensorEntity):
             name="NOVEC electricity",
         )
 
+    @property
+    def available(self) -> bool:
+        """Keep the last known values when a sync fails.
 
-class NovecEnergySensor(NovecSensor):
-    """Cumulative NOVEC electricity consumption in kWh."""
+        They describe a past interval and stay true. The latest data sensor
+        shows how old they are.
+        """
+        return self.coordinator.data is not None
 
     @property
-    def native_value(self) -> float:
-        """Return total imported energy."""
-        return self.coordinator.data.total_kwh
-
-
-class NovecPowerSensor(NovecSensor):
-    """Average power for the latest SmartHub interval."""
-
-    @property
-    def native_value(self) -> float | None:
-        """Return the latest interval's average power in watts."""
-        interval = self.coordinator.data.latest_interval
-        if interval is None:
+    def native_value(self) -> float | datetime | None:
+        """Return the sensor's value."""
+        if self.coordinator.data is None:
             return None
-        return round(interval.average_power_w, 1)
+        return self.entity_description.value(self.coordinator.data)

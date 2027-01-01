@@ -7,14 +7,29 @@
           "password": "SmartHub password"
         },
         "description": "Sign in with your NOVEC SmartHub account. The integration discovers your electric account automatically."
+      },
+      "account": {
+        "data": {
+          "account_selection": "Account"
+        },
+        "description": "Choose the electric account to track."
+      },
+      "reauth_confirm": {
+        "data": {
+          "username": "SmartHub username",
+          "password": "SmartHub password"
+        },
+        "description": "NOVEC SmartHub keeps refusing the saved login. Enter the username and password that work at novec.smarthub.coop. Logins that need a two-factor code are not supported."
       }
     },
     "error": {
-      "invalid_auth": "NOVEC rejected the username or password.",
+      "invalid_auth": "NOVEC rejected the login. Logins that need a two-factor code are not supported.",
       "cannot_connect": "Could not connect to NOVEC SmartHub or discover an electric account."
     },
     "abort": {
-      "already_configured": "This NOVEC account and service location are already configured."
+      "already_configured": "This NOVEC account and service location are already configured.",
+      "reauth_successful": "The NOVEC login was updated.",
+      "wrong_account": "This login does not have access to the NOVEC account that is set up here."
     }
   }
 }

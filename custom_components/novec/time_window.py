@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, time
+
+from .const import UTILITY_TIME_ZONE
 
 
-def usage_query_window(now: datetime, lookback: timedelta) -> tuple[datetime, datetime]:
-    """Return the completed multi-day window expected by SmartHub.
+def usage_query_window(first_day: date, last_day: date) -> tuple[datetime, datetime]:
+    """Return the instants that cover whole local days.
 
     SmartHub may return an empty completed response when a request ends at the
     current instant. Its Usage Explorer instead queries through 23:59 local
     time, so mirror that behavior and let SmartHub return available intervals.
     """
-    end = now.replace(hour=23, minute=59, second=0, microsecond=0)
-    return end - lookback + timedelta(minutes=1), end
+    return (
+        datetime.combine(first_day, time(0, 0), UTILITY_TIME_ZONE),
+        datetime.combine(last_day, time(23, 59), UTILITY_TIME_ZONE),
+    )
